@@ -4,22 +4,17 @@ import { createBoilingSprite } from './boilingSprite';
 import type { CoveredSwap, WipeTransition } from './wipeTransition';
 import { createMenuCanvas, type MenuCanvas } from '../layout/menuLayout';
 import { playCatalogSound } from '../audio/soundCatalog';
+import wipeFrames from './wipeExportFrames.json';
 
-export const CURTAIN_FRAME_MS = 84;
-export const CURTAIN_CLOSED_HOLD_MS = 375;
+export const CURTAIN_FRAME_MS = wipeFrames.curtainFrameMs;
+export const CURTAIN_CLOSED_HOLD_MS = wipeFrames.curtainClosedHoldMs;
 
 export type CurtainWipeState = 'open' | 'closed' | 'animating';
 export type CurtainLayout = 'portrait' | 'landscape';
 /** Ordered from fully open to fully closed. */
 export type CurtainAssetSet = readonly string[];
 
-const LANDSCAPE_ASSETS: CurtainAssetSet = [
-  '/wipes/curtains/curtains-open-sheet.webp',
-  '/wipes/curtains/curtains-frame1-sheet.webp',
-  '/wipes/curtains/curtains-frame2-sheet.webp',
-  '/wipes/curtains/curtains-frame3-sheet.webp',
-  '/wipes/curtains/curtains-closed-sheet.webp',
-];
+const LANDSCAPE_ASSETS: CurtainAssetSet = wipeFrames.landscapeCurtainAssets;
 
 const PORTRAIT_ASSETS: CurtainAssetSet = [
   '/wipes/curtains/portrait/frame6-sheet.webp',

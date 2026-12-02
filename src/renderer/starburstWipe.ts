@@ -2,25 +2,14 @@ import { AnimationPlayer } from '../animation/animationPlayer';
 import type { BoilClock } from '../animation/boilClock';
 import { createBoilingSprite } from './boilingSprite';
 import type { CoveredSwap } from './wipeTransition';
-import { ANIMATION_FRAME_MS } from '../core/time';
+import wipeFrames from './wipeExportFrames.json';
 import { playCatalogSound } from '../audio/soundCatalog';
 
-const STEP_MS = ANIMATION_FRAME_MS;
+const STEP_MS = wipeFrames.starburstStepMs;
 
 // These are composite drawings, not a forward/reverse frame sequence. Order and
 // layering match the original canvas renderer. Step 5 is fully white.
-export const STARBURST_WIPE_STEPS = [
-  ['1-w'],
-  ['2-w', '1'],
-  ['3-w', '1', '2'],
-  ['4-w', '2', '3'],
-  ['4-w', '3'],
-  ['4-w'],
-  ['4', '3-w'],
-  ['3', '2-w'],
-  ['2', '1-w'],
-  ['1'],
-] as const;
+export const STARBURST_WIPE_STEPS: readonly (readonly string[])[] = wipeFrames.starburstSteps;
 
 const source = (name: string) => `/wipes/starburst-wipe/${name}-sheet.webp`;
 
@@ -35,7 +24,7 @@ export async function playStarburstWipe(
   const layer = document.createElement('div');
   layer.className = 'starburst-wipe';
   const sprites = [0, 1, 2].map((index) => {
-    const sprite = createBoilingSprite({ src: source(STARBURST_WIPE_STEPS[0]![0]), clock, className: 'starburst-wipe__sprite' });
+    const sprite = createBoilingSprite({ src: source(STARBURST_WIPE_STEPS[0]![0]!), clock, className: 'starburst-wipe__sprite' });
     sprite.element.dataset.layer = String(index);
     if (index > 0) sprite.element.hidden = true;
     layer.append(sprite.element);
@@ -57,7 +46,7 @@ export async function playStarburstWipe(
     await player.play(STARBURST_WIPE_STEPS.slice(0, 6).map((value) => ({ value, durationMs: STEP_MS })));
     if (signal?.aborted) return;
     await whileCovered();
-    paint(STARBURST_WIPE_STEPS[5]);
+    paint(STARBURST_WIPE_STEPS[5]!);
     await player.play(STARBURST_WIPE_STEPS.slice(6).map((value) => ({ value, durationMs: STEP_MS })));
   } finally {
     signal?.removeEventListener('abort', abort);

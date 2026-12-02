@@ -27,6 +27,16 @@ describe('WhiteboardModel', () => {
     expect(model.snapshot().operations.map((operation) => operation.id)).toEqual(['server']);
   });
 
+  test('private operation stays in the current view but disappears on a fresh public snapshot', () => {
+    const model = new WhiteboardModel();
+    const publicBoard = { ...createEmptyWhiteboard(), operations: [stroke('public')] };
+    model.setSnapshot(publicBoard);
+    model.append({ ...stroke('private', 'client-private'), sequence: 2 });
+    expect(model.snapshot().operations.map((operation) => operation.id)).toEqual(['public', 'private']);
+    model.setSnapshot(publicBoard);
+    expect(model.snapshot().operations.map((operation) => operation.id)).toEqual(['public']);
+  });
+
   test('snapshot replaces state and trim removes content above the rolling window', () => {
     const model = new WhiteboardModel();
     model.setSnapshot({ ...createEmptyWhiteboard(), operations: [

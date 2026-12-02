@@ -97,6 +97,7 @@ export type WhiteboardServerMessage =
   | { type: 'synced'; sequence: number }
   | { type: 'snapshot'; board: WhiteboardSnapshot }
   | { type: 'operation'; operation: WhiteboardOperation }
+  | { type: 'private-operation'; operation: WhiteboardOperation }
   | { type: 'trim'; top: number }
   | { type: 'prune'; throughSequence: number }
   | { type: 'reset'; board: WhiteboardSnapshot }
@@ -126,5 +127,5 @@ export function shouldPruneWhiteboardOperations(
 
 export function isWhiteboardServerMessage(value: unknown): value is WhiteboardServerMessage {
   if (!value || typeof value !== 'object' || !('type' in value)) return false;
-  return ['snapshot', 'operation', 'trim', 'prune', 'reset', 'error', 'synced'].includes(String(value.type));
+  return ['snapshot', 'operation', 'private-operation', 'trim', 'prune', 'reset', 'error', 'synced'].includes(String(value.type));
 }

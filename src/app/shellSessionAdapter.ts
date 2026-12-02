@@ -23,6 +23,7 @@ export interface AccountState { signedIn: boolean; accountType: PlayerAccountTyp
 
 export interface ShellSessionListener {
   connection(state: ConnectionState): void;
+  sessionExpired?(): void;
   matchFound(): void;
   snapshot(snapshot: ServerSnapshot): void;
   whiteboard?(message: WhiteboardServerMessage): void;
@@ -98,6 +99,7 @@ export class WebSocketShellSessionAdapter implements ShellSessionAdapter {
   private intentionallyClosed = false;
   private whiteboardSocket?: WebSocket;
   private whiteboardReconnect?: ReturnType<typeof setTimeout>;
+  private whiteboardReconnectFailures = 0;
   private whiteboardActive = false;
   private whiteboardAwaitingSnapshot = false;
   private readonly whiteboardPending = new Map<string, WhiteboardClientMessage>();
@@ -105,6 +107,8 @@ export class WebSocketShellSessionAdapter implements ShellSessionAdapter {
   private lobbyVisitId = '';
   private lobbySocket?: WebSocket;
   private lobbyReconnect?: ReturnType<typeof setTimeout>;
+  private lobbyReconnectFailures = 0;
+  private checkingSocketAuth = false;
   private onlineActive = false;
   private lobbyPresence: LobbyPresence = 'idle';
   private readonly authClient: GameAuthClient;
@@ -555,17 +559,21 @@ export class WebSocketShellSessionAdapter implements ShellSessionAdapter {
     const url = new URL(`${this.baseUrl}/lobby`); url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
     const socket = new WebSocket(url, LOBBY_SOCKET_PROTOCOL); this.lobbySocket = socket;
     socket.addEventListener('open', () => {
+      this.lobbyReconnectFailures = 0;
       socket.send(JSON.stringify({ type: 'presence', presence: this.lobbyPresence }));
       this.updateLobbyConnectionState();
     });
     socket.addEventListener('message', (event) => {
       try { const message = JSON.parse(String(event.data)); if (isLobbyServerMessage(message) && message.type === 'roster') this.listener?.roster?.(message.players, message.selfId); } catch { /* ignore malformed server data */ }
     });
-    socket.addEventListener('close', () => {
+    socket.addEventListener('close', (event) => {
       if (this.lobbySocket !== socket) return;
       this.lobbySocket = undefined;
       this.updateLobbyConnectionState();
-      if (this.onlineActive) this.lobbyReconnect = setTimeout(() => { this.lobbyReconnect = undefined; this.connectLobbyPresence(); }, 1_000);
+      if (this.onlineActive) {
+        void this.checkSocketAuth();
+        this.lobbyReconnect = setTimeout(() => { this.lobbyReconnect = undefined; this.connectLobbyPresence(); }, reconnectDelay(++this.lobbyReconnectFailures));
+      }
     });
   }
 
@@ -590,10 +598,11 @@ export class WebSocketShellSessionAdapter implements ShellSessionAdapter {
       this.updateLobbyConnectionState();
       if (this.whiteboardActive) this.whiteboardReconnect = setTimeout(() => {
         this.whiteboardReconnect = undefined; this.connectWhiteboard();
-      }, 1_000);
+      }, reconnectDelay(++this.whiteboardReconnectFailures));
     };
     socket.addEventListener('open', () => {
       if (this.whiteboardSocket !== socket) return;
+      this.whiteboardReconnectFailures = 0;
       for (const message of this.whiteboardPending.values()) socket.send(JSON.stringify(message));
       this.updateLobbyConnectionState();
       syncInterval = setInterval(() => {
@@ -615,7 +624,7 @@ export class WebSocketShellSessionAdapter implements ShellSessionAdapter {
           syncTimeout = undefined;
         }
         if (message.type === 'synced') return;
-        if (message.type === 'operation' && message.operation.clientOperationId) this.whiteboardPending.delete(message.operation.clientOperationId);
+        if ((message.type === 'operation' || message.type === 'private-operation') && message.operation.clientOperationId) this.whiteboardPending.delete(message.operation.clientOperationId);
         if (message.type === 'error' && message.clientOperationId) this.whiteboardPending.delete(message.clientOperationId);
         if (message.type === 'reset') this.whiteboardPending.clear();
         if (message.type === 'snapshot' || message.type === 'reset') {
@@ -625,12 +634,15 @@ export class WebSocketShellSessionAdapter implements ShellSessionAdapter {
         if (message.type === 'snapshot' || message.type === 'reset') this.updateLobbyConnectionState();
       } catch { /* ignore malformed server data */ }
     });
-    socket.addEventListener('close', () => {
+    socket.addEventListener('close', (event) => {
       stopSync();
       if (this.whiteboardSocket !== socket) return;
       this.whiteboardSocket = undefined;
       this.updateLobbyConnectionState();
-      if (this.whiteboardActive) this.whiteboardReconnect = setTimeout(() => { this.whiteboardReconnect = undefined; this.connectWhiteboard(); }, 1_000);
+      if (this.whiteboardActive) {
+        void this.checkSocketAuth();
+        this.whiteboardReconnect = setTimeout(() => { this.whiteboardReconnect = undefined; this.connectWhiteboard(); }, reconnectDelay(++this.whiteboardReconnectFailures));
+      }
     });
   }
 
@@ -638,6 +650,19 @@ export class WebSocketShellSessionAdapter implements ShellSessionAdapter {
     if (!this.onlineActive || !this.whiteboardActive) return;
     const ready = this.lobbySocket?.readyState === WebSocket.OPEN && this.whiteboardSocket?.readyState === WebSocket.OPEN && !this.whiteboardAwaitingSnapshot;
     this.listener?.connection(ready ? 'connected' : 'reconnecting');
+  }
+
+  private async checkSocketAuth(): Promise<void> {
+    if (this.checkingSocketAuth) return;
+    this.checkingSocketAuth = true;
+    try {
+      const response = await fetch(`${this.baseUrl}/player-session`, { credentials: 'include', cache: 'no-store' });
+      if (response.status !== 401 || !this.onlineActive) return;
+      this.disconnectOnline();
+      this.resetAuthenticationState();
+      this.listener?.sessionExpired?.();
+    } catch { /* retry when the network recovers */ }
+    finally { this.checkingSocketAuth = false; }
   }
 
   private async pollMatchmaking(generation: number, attemptId: string): Promise<void> {
@@ -853,6 +878,10 @@ export function serializeVariantCommand(command: unknown): unknown {
 
 function isSnapshotEnvelope(value: ServerSnapshot | { snapshot?: ServerSnapshot }): value is { snapshot?: ServerSnapshot } {
   return 'snapshot' in value;
+}
+
+function reconnectDelay(failures: number): number {
+  return Math.min(30_000, 1_000 * 2 ** Math.min(failures - 1, 5));
 }
 
 function isServerSnapshot(value: unknown): value is ServerSnapshot {

@@ -52,6 +52,7 @@ export async function purgeAccountData(db: DeletionDatabase, authUserId: string,
       (SELECT player_id FROM players WHERE auth_user_id = ?)` ).bind(authUserId),
     db.prepare(`UPDATE whiteboard_archive SET player_id = NULL, display_name = 'Deleted player', account_type = 'deleted' WHERE player_id IN
       (SELECT player_id FROM players WHERE auth_user_id = ?)` ).bind(authUserId),
+    db.prepare('DELETE FROM shadowbans WHERE player_id IN (SELECT player_id FROM players WHERE auth_user_id = ?)').bind(authUserId),
     db.prepare('DELETE FROM local_match_grants WHERE player_id IN (SELECT player_id FROM players WHERE auth_user_id = ?)').bind(authUserId),
     db.prepare('DELETE FROM local_progress_awards WHERE player_id IN (SELECT player_id FROM players WHERE auth_user_id = ?)').bind(authUserId),
     db.prepare('DELETE FROM player_emblems WHERE player_id IN (SELECT player_id FROM players WHERE auth_user_id = ?)').bind(authUserId),

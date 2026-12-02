@@ -254,7 +254,7 @@ export function createGameLayout<TLayoutName extends string>(
     const sceneGeometry = config('scene').layouts[orientation];
     applyLayoutGeometry(youTag.element, getYouTagGeometry(viewer, orientation, sceneGeometry, layout.width));
     options.onLayoutChange?.(layout);
-  });
+  }, { maxScale: Number.POSITIVE_INFINITY });
 
   return {
     element: screen,

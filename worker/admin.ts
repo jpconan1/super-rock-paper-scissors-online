@@ -43,6 +43,11 @@ export async function adminRoute(request: Request, env: AdminEnv, url: URL): Pro
     return result({ lobby, queue, whiteboard, refreshedAt: Date.now() });
   }
   if (url.pathname === '/admin/api/accounts') return accounts(env.DB, url);
+  if (url.pathname === '/admin/api/shadowbans') {
+    if (request.method === 'GET') return shadowbanActivity(env.DB, url);
+    if (request.method === 'POST') return updateShadowban(request, env, session.user.email);
+    return result({ error: 'Method not allowed.' }, 405);
+  }
   if (url.pathname === '/admin/api/emblems') {
     if (request.method === 'GET') return emblemHistory(env.DB, url);
     if (request.method === 'POST') return updateEmblem(request, env.DB, session.user.email);
@@ -105,6 +110,48 @@ async function accounts(db: D1Database, url: URL): Promise<Response> {
     SUM(CASE WHEN p.account_type <> 'guest' THEN 1 ELSE 0 END) protected FROM user u JOIN players p ON p.auth_user_id = u.id
     LEFT JOIN test_players t ON t.player_id = p.player_id WHERE t.player_id IS NULL`).first();
   return result({ rows: rows.results, totals, page });
+}
+
+async function shadowbanActivity(db: D1Database, url: URL): Promise<Response> {
+  const playerId = (url.searchParams.get('playerId') ?? '').trim();
+  const bans = await db.prepare(`SELECT b.player_id playerId, p.display_name displayName, b.reason, b.banned_by bannedBy, b.banned_at bannedAt
+    FROM shadowbans b JOIN players p ON p.player_id = b.player_id ORDER BY b.banned_at DESC LIMIT 100`).all();
+  if (!playerId) return result({ bans: bans.results });
+  if (!/^[a-z]+-[a-z]+-[a-z]+-[a-z]+-\d{2}$/.test(playerId)) return result({ error: 'Invalid player ID.' }, 400);
+  const [whiteboard, events, queue, matches] = await Promise.all([
+    db.prepare(`SELECT occurred_at occurredAt, operation_json operationJson FROM whiteboard_archive
+      WHERE player_id = ? AND shadowbanned = 1 ORDER BY occurred_at DESC LIMIT 100`).bind(playerId).all(),
+    db.prepare(`SELECT occurred_at occurredAt, event_type eventType, metadata_json metadataJson FROM analytics_events
+      WHERE player_id = ? ORDER BY occurred_at DESC LIMIT 100`).bind(playerId).all(),
+    db.prepare(`SELECT attempt_id attemptId, started_at startedAt, ended_at endedAt, outcome, match_id matchId
+      FROM matchmaking_attempts WHERE player_id = ? ORDER BY started_at DESC LIMIT 50`).bind(playerId).all(),
+    db.prepare(`SELECT match_id matchId, completed_at completedAt, winner_id winnerId FROM match_results
+      WHERE p1_id = ? OR p2_id = ? ORDER BY completed_at DESC LIMIT 50`).bind(playerId, playerId).all(),
+  ]);
+  return result({ bans: bans.results, playerId,
+    whiteboard: whiteboard.results.map((row) => ({ occurredAt: row.occurredAt, operation: JSON.parse(String(row.operationJson)) })),
+    events: events.results.map((row) => ({ occurredAt: row.occurredAt, eventType: row.eventType, metadata: JSON.parse(String(row.metadataJson)) })),
+    queue: queue.results, matches: matches.results });
+}
+
+async function updateShadowban(request: Request, env: AdminEnv, adminEmail: string): Promise<Response> {
+  const body = await request.json().catch(() => null) as { action?: unknown; playerId?: unknown; reason?: unknown } | null;
+  if (!body || (body.action !== 'ban' && body.action !== 'unban') || typeof body.playerId !== 'string'
+    || !/^[a-z]+-[a-z]+-[a-z]+-[a-z]+-\d{2}$/.test(body.playerId)
+    || (body.action === 'ban' && (typeof body.reason !== 'string' || !body.reason.trim() || body.reason.length > 500))) {
+    return result({ error: 'Valid player ID, action, and ban reason required.' }, 400);
+  }
+  const player = await env.DB.prepare('SELECT 1 FROM players WHERE player_id = ? AND auth_user_id IS NOT NULL').bind(body.playerId).first();
+  if (!player) return result({ error: 'Player not found.' }, 404);
+  const changed = await (env.MATCHMAKER.getByName('global') as unknown as {
+    changeShadowban(playerId: string, action: 'ban' | 'unban', reason: string, adminEmail: string): Promise<'changed' | 'active-match'>;
+  }).changeShadowban(body.playerId, body.action, body.action === 'ban' ? (body.reason as string).trim() : '', adminEmail);
+  if (changed === 'active-match') return result({ error: 'Player is in an active match. Try again when it ends.' }, 409);
+  await env.DB.prepare(`INSERT INTO analytics_events (event_id, event_type, occurred_at, player_id, metadata_json, is_test)
+    VALUES (?, ?, ?, ?, ?, 0)`).bind(crypto.randomUUID(), `admin-shadowban-${body.action}`, Date.now(), body.playerId,
+    JSON.stringify({ adminEmail, ...(body.action === 'ban' ? { reason: (body.reason as string).trim() } : {}) })).run();
+  await (env.LOBBY.getByName('global') as unknown as { refreshRoster(): Promise<void> }).refreshRoster();
+  return result({ ok: true });
 }
 
 async function updateEmblem(request: Request, db: D1Database, adminEmail: string): Promise<Response> {
@@ -193,10 +240,10 @@ async function whiteboardHistory(db: D1Database, url: URL): Promise<Response> {
   const page = pageNumber(url); const player = (url.searchParams.get('player') ?? '').slice(0, 100);
   const from = boundedTimestamp(url.searchParams.get('from'), 0); const to = boundedTimestamp(url.searchParams.get('to'), Date.now());
   const rows = await db.prepare(`SELECT w.operation_id operationId, w.sequence, w.occurred_at occurredAt, w.player_id playerId,
-    w.display_name displayName, w.account_type accountType, w.operation_json operationJson, w.is_test isTest, u.email
+    w.display_name displayName, w.account_type accountType, w.operation_json operationJson, w.is_test isTest, w.shadowbanned, u.email
     FROM whiteboard_archive w LEFT JOIN players p ON p.player_id = w.player_id LEFT JOIN user u ON u.id = p.auth_user_id
-    WHERE (? = '' OR w.player_id = ?) AND w.occurred_at BETWEEN ? AND ? ORDER BY w.sequence ASC LIMIT 500 OFFSET ?`)
-    .bind(player, player, from, to, page * 500).all();
+    WHERE (? = '' OR w.player_id = ?) AND (? <> '' OR w.shadowbanned = 0) AND w.occurred_at BETWEEN ? AND ? ORDER BY w.occurred_at ASC, w.sequence ASC LIMIT 500 OFFSET ?`)
+    .bind(player, player, player, from, to, page * 500).all();
   return result({ rows: rows.results.map((row) => ({ ...row, operation: JSON.parse(String(row.operationJson)) })), page });
 }
 

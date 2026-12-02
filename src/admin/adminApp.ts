@@ -85,7 +85,7 @@ async function lobby(host: HTMLElement, baseUrl: string): Promise<() => void> {
       const players = data.lobby as Json[]; const queue = data.queue.players as Json[];
       host.replaceChildren(titleRow('Live lobby', `updated ${time(data.refreshedAt)}`), panel(`Players (${players.length})`, table(
         ['Name', 'Account', 'Test', 'Presence', 'Connected'], players.map((p) => [p.displayName, p.accountType, p.isTest ? 'TEST' : '', p.presence, duration(Date.now() - p.connectedAt)]))),
-      panel(`Queue (${queue.length})`, table(['Name', 'Test', 'Rating', 'Waiting'], queue.map((p) => [p.name, p.isTest ? 'TEST' : '', p.rating, duration(Date.now() - p.startedAt)]))));
+      panel(`Queue (${queue.length})`, table(['Name', 'Shadowban', 'Test', 'Rating', 'Waiting'], queue.map((p) => [p.name, p.shadowbanned ? 'Yes' : '', p.isTest ? 'TEST' : '', p.rating, duration(Date.now() - p.startedAt)]))));
     } catch (error) { if (!stopped) showError(host, error); }
   }; await refresh(); const timer = window.setInterval(() => void refresh(), 3_000); return () => { stopped = true; clearInterval(timer); };
 }
@@ -143,9 +143,55 @@ async function accounts(host: HTMLElement, baseUrl: string): Promise<void> {
     const revoke = element('button', 'admin-button', 'Revoke') as HTMLButtonElement; revoke.onclick = action('revoke');
     controls.append(player, emblem, reason, inspect, grant, revoke);
     const ownership = element('div', 'admin-maintenance'); ownership.append(controls, history);
-    host.replaceChildren(titleRow('Accounts', `${data.totals?.total ?? 0} total`), input, panel('Emblem ownership', ownership), panel('Players', table(
+    host.replaceChildren(titleRow('Accounts', `${data.totals?.total ?? 0} total`), input, await shadowbanPanel(baseUrl), panel('Emblem ownership', ownership), panel('Players', table(
       ['Name', 'Player ID', 'Email', 'Type', 'Test', 'Rating', 'Matches', 'Emblems', 'Created'], data.rows.map((r: Json) => [r.displayName ?? '—', r.playerId ?? '—', r.email ?? '—', r.accountType, r.isTest ? 'TEST' : '', r.rating ?? '—', r.matches ?? 0, r.emblems ?? '—', date(r.createdAt)])))); };
   await render();
+}
+
+async function shadowbanPanel(baseUrl: string): Promise<HTMLElement> {
+  const box = element('div', 'admin-maintenance');
+  const controls = element('div', 'admin-maintenance-actions');
+  const player = document.createElement('input'); player.className = 'admin-input'; player.placeholder = 'Player ID';
+  const reason = document.createElement('input'); reason.className = 'admin-input'; reason.placeholder = 'Ban reason';
+  const activity = element('div', 'admin-maintenance');
+  const active = element('div', 'admin-maintenance');
+  const refresh = async () => {
+    const data = await api(baseUrl, `/admin/api/shadowbans${player.value.trim() ? `?playerId=${encodeURIComponent(player.value.trim())}` : ''}`);
+    active.replaceChildren(table(['Player', 'Player ID', 'Reason', 'Banned by', 'Since'], data.bans.map((row: Json) =>
+      [row.displayName, row.playerId, row.reason, row.bannedBy, date(row.bannedAt)])));
+    if (!data.playerId) { activity.replaceChildren(element('p', '', 'Enter a player ID to inspect activity.')); return; }
+    const board = table(['Time', 'Whiteboard attempt'], data.whiteboard.map((row: Json) =>
+      [date(row.occurredAt), row.operation.kind === 'text' ? `${row.operation.displayName ? `${row.operation.displayName}: ` : ''}${row.operation.text}` : `${row.operation.kind} (${row.operation.points.length} points)`]));
+    const boardView = element('div', 'admin-whiteboard-stage');
+    const canvas = document.createElement('canvas'); canvas.className = 'admin-whiteboard-canvas'; canvas.width = 760; canvas.height = 450;
+    boardView.append(canvas, board);
+    const events = table(['Time', 'Event', 'Details'], data.events.map((row: Json) =>
+      [date(row.occurredAt), row.eventType, JSON.stringify(row.metadata)]));
+    const queue = table(['Started', 'Ended', 'Result', 'Match'], data.queue.map((row: Json) =>
+      [date(row.startedAt), date(row.endedAt), row.outcome ?? 'waiting', row.matchId ?? '—']));
+    const matches = table(['Completed', 'Match', 'Winner'], data.matches.map((row: Json) =>
+      [date(row.completedAt), row.matchId, row.winnerId ?? '—']));
+    activity.replaceChildren(panel('Whiteboard attempts', boardView), panel('Lobby and game events', events), panel('Queue attempts', queue), panel('Matches', matches));
+    renderBoard(canvas, [...data.whiteboard].reverse().map((row: Json) => row.operation));
+  };
+  const inspect = element('button', 'admin-button', 'Inspect') as HTMLButtonElement; inspect.onclick = () => void refresh();
+  const ban = element('button', 'admin-button', 'Shadowban') as HTMLButtonElement;
+  ban.onclick = async () => {
+    if (!player.value.trim() || !reason.value.trim() || !confirm(`Shadowban ${player.value.trim()}?`)) return;
+    try { await post(baseUrl, '/admin/api/shadowbans', { action: 'ban', playerId: player.value.trim(), reason: reason.value.trim() }); await refresh(); }
+    catch (error) { activity.replaceChildren(element('p', 'admin-error', String(error))); }
+  };
+  const unban = element('button', 'admin-button', 'Unban') as HTMLButtonElement;
+  unban.onclick = async () => {
+    if (!player.value.trim() || !confirm(`Unban ${player.value.trim()}?`)) return;
+    try { await post(baseUrl, '/admin/api/shadowbans', { action: 'unban', playerId: player.value.trim() }); await refresh(); }
+    catch (error) { activity.replaceChildren(element('p', 'admin-error', String(error))); }
+  };
+  controls.append(player, reason, inspect, ban, unban); box.append(controls, active, activity);
+  const initial = await api(baseUrl, '/admin/api/shadowbans');
+  player.value = initial.bans[0]?.playerId ?? '';
+  await refresh();
+  return panel('Shadowbans', box);
 }
 
 async function emblemMonitor(host: HTMLElement, baseUrl: string): Promise<void> {

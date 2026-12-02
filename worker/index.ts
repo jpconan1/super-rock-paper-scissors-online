@@ -30,6 +30,7 @@ import {
   PLAYER_NAME_MAX_LENGTH, normalizePlayerDisplayName, playerProfile,
 } from '../src/protocol/playerProfile';
 import { claimReadablePlayerId, type PlayerAccountType } from '../src/protocol/playerId';
+import { queueLane, visibleToViewer } from '../src/core/shadowban';
 import type { EquippedPlayerEmblem, OwnablePlayerEmblem } from '../src/core/playerEmblem';
 import { CUSTOM_EMBLEM_HEIGHT, CUSTOM_EMBLEM_FRAME_COUNT, CUSTOM_EMBLEM_MAX_DOCUMENT_BYTES, CUSTOM_EMBLEM_MAX_IMAGE_BYTES, CUSTOM_EMBLEM_WIDTH, isCustomEmblemDocument, type CustomEmblemMeta } from '../src/core/customEmblem';
 import { EMBLEM_MISSIONS, type EmblemMissionStatus } from '../src/core/emblemMission';
@@ -192,6 +193,11 @@ export class MatchObject extends DurableObject<Env> {
         return;
       }
       this.record.accepted.push({ revision: this.record.revision, seat: attachment.seat, command });
+      const playerId = this.record.playerIds?.[attachment.seat];
+      if (playerId && await isShadowbanned(this.env.DB, playerId)) {
+        await recordEvent(this.env.DB, `shadow-match-command:${command.commandId}`, 'shadow-match-command', Date.now(),
+          undefined, undefined, playerId, { matchId: this.record.matchId, payload: command.payload }).catch(() => {});
+      }
       await this.finalizeRating();
       await this.ctx.storage.put('match', this.record);
       await this.scheduleAlarm();
@@ -317,9 +323,30 @@ export class MatchObject extends DurableObject<Env> {
 
 const MATCHMAKING_QUEUE_TTL_MS = 5_000;
 const MATCH_TICKET_TTL_MS = 30_000;
+const queueKey = (shadowbanned: boolean): string => queueLane(shadowbanned) === 'shadow' ? 'queue:shadow' : 'queue';
+
+async function isShadowbanned(db: D1Database, playerId: string): Promise<boolean> {
+  return Boolean(await db.prepare('SELECT 1 FROM shadowbans WHERE player_id = ?').bind(playerId).first());
+}
 
 export class MatchmakerObject extends DurableObject<Env> {
   private pendingQueueOperation: Promise<void> = Promise.resolve();
+
+  async changeShadowban(playerId: string, action: 'ban' | 'unban', reason: string, adminEmail: string): Promise<'changed' | 'active-match'> {
+    return this.serializeQueueOperation(async () => {
+      if (action === 'ban' && await this.hasActiveMatch(playerId)) return 'active-match';
+      if (action === 'ban') {
+        await this.env.DB.prepare(`INSERT INTO shadowbans (player_id, reason, banned_by, banned_at) VALUES (?, ?, ?, ?)
+          ON CONFLICT(player_id) DO UPDATE SET reason = excluded.reason, banned_by = excluded.banned_by, banned_at = excluded.banned_at`)
+          .bind(playerId, reason, adminEmail, Date.now()).run();
+      } else await this.env.DB.prepare('DELETE FROM shadowbans WHERE player_id = ?').bind(playerId).run();
+      for (const key of ['queue', 'queue:shadow']) {
+        const queue = (await this.ctx.storage.get<MatchmakingQueueEntry[]>(key)) ?? [];
+        await this.ctx.storage.put(key, queue.filter((entry) => entry.guestId !== playerId));
+      }
+      return 'changed';
+    });
+  }
 
   private serializeQueueOperation<T>(operation: () => Promise<T>): Promise<T> {
     const result = this.pendingQueueOperation.then(operation);
@@ -337,7 +364,9 @@ export class MatchmakerObject extends DurableObject<Env> {
 
   async getAdminSnapshot(): Promise<{ players: Array<MatchmakingQueueEntry & { startedAt: number; isTest: boolean }>; longestWaitMs: number }> {
     const now = Date.now();
-    const active = ((await this.ctx.storage.get<MatchmakingQueueEntry[]>('queue')) ?? []).filter((entry) => now - entry.queuedAt < MATCHMAKING_QUEUE_TTL_MS);
+    const active = (await Promise.all(['queue', 'queue:shadow'].map((key) => this.ctx.storage.get<MatchmakingQueueEntry[]>(key))))
+      .flatMap((queue, index) => (queue ?? []).filter((entry) => now - entry.queuedAt < MATCHMAKING_QUEUE_TTL_MS)
+        .map((entry) => ({ ...entry, shadowbanned: index === 1 })));
     const players = await Promise.all(active.map(async (entry) => {
       const attempt = await this.env.DB.prepare(`SELECT a.started_at, CASE WHEN t.player_id IS NULL THEN 0 ELSE 1 END is_test
         FROM matchmaking_attempts a LEFT JOIN test_players t ON t.player_id = a.player_id WHERE a.attempt_id = ?`)
@@ -353,6 +382,8 @@ export class MatchmakerObject extends DurableObject<Env> {
 
   private async enqueueExclusive(guestId: string, attemptId: string): Promise<{ status: 'waiting' | 'owned-elsewhere' } | ({ status: 'matched' } & MatchTicket)> {
     const player = await getPlayer(this.env.DB, guestId);
+    const shadowbanned = await isShadowbanned(this.env.DB, guestId);
+    const laneKey = queueKey(shadowbanned);
     const name = player.displayName;
     const now = Date.now();
     const ticketKey = matchmakingTicketKey(guestId, attemptId);
@@ -363,7 +394,10 @@ export class MatchmakerObject extends DurableObject<Env> {
       await this.ctx.storage.delete(ticketKey);
     }
     if (await this.hasActiveMatch(guestId)) return { status: 'owned-elsewhere' };
-    const queue = (await this.ctx.storage.get<MatchmakingQueueEntry[]>('queue')) ?? [];
+    const storedQueue = (await this.ctx.storage.get<MatchmakingQueueEntry[]>(laneKey)) ?? [];
+    const queue = (await Promise.all(storedQueue.map(async (entry) =>
+      await isShadowbanned(this.env.DB, entry.guestId) === shadowbanned ? entry : null)))
+      .filter((entry): entry is MatchmakingQueueEntry => entry !== null);
     const refreshed = refreshMatchmakingQueue(queue, guestId, attemptId, name, player.rating, now, MATCHMAKING_QUEUE_TTL_MS, player.totalProgressUnits, player.unlockAllClasses, player.equippedEmblem, player.customEmblem, player.prestigeCount);
     if (refreshed.ownedElsewhere) return { status: 'owned-elsewhere' };
     await this.env.DB.prepare(`INSERT OR IGNORE INTO matchmaking_attempts (attempt_id, player_id, started_at) VALUES (?, ?, ?)`)
@@ -371,11 +405,11 @@ export class MatchmakerObject extends DurableObject<Env> {
     await recordEvent(this.env.DB, `queue-start:${attemptId}`, 'queue-start', now, undefined, undefined, guestId);
     const opponent = refreshed.opponent;
     if (!opponent) {
-      await this.ctx.storage.put('queue', refreshed.queue);
+      await this.ctx.storage.put(laneKey, refreshed.queue);
       await this.scheduleCleanup(now + MATCHMAKING_QUEUE_TTL_MS);
       return { status: 'waiting' };
     }
-    await this.ctx.storage.put('queue', refreshed.queue);
+    await this.ctx.storage.put(laneKey, refreshed.queue);
     const id = this.env.MATCHES.newUniqueId();
     const matchId = id.toString();
     const initialized = await this.env.MATCHES.get(id).initialize(matchId, {
@@ -413,8 +447,10 @@ export class MatchmakerObject extends DurableObject<Env> {
   }
 
   private async cancelExclusive(guestId: string, attemptId: string): Promise<void> {
-    const queue = (await this.ctx.storage.get<MatchmakingQueueEntry[]>('queue')) ?? [];
-    await this.ctx.storage.put('queue', queue.filter((entry) => entry.guestId !== guestId || entry.attemptId !== attemptId));
+    for (const key of ['queue', 'queue:shadow']) {
+      const queue = (await this.ctx.storage.get<MatchmakingQueueEntry[]>(key)) ?? [];
+      await this.ctx.storage.put(key, queue.filter((entry) => entry.guestId !== guestId || entry.attemptId !== attemptId));
+    }
     await this.ctx.storage.delete(matchmakingTicketKey(guestId, attemptId));
     const now = Date.now();
     await this.env.DB.prepare(`UPDATE matchmaking_attempts SET ended_at = ?, outcome = 'cancelled' WHERE attempt_id = ? AND player_id = ? AND ended_at IS NULL`)
@@ -428,7 +464,7 @@ export class MatchmakerObject extends DurableObject<Env> {
 
   private async cleanupExclusive(): Promise<void> {
     const now = Date.now();
-    const storedQueue = (await this.ctx.storage.get<MatchmakingQueueEntry[]>('queue')) ?? [];
+    const storedQueue = (await Promise.all(['queue', 'queue:shadow'].map((key) => this.ctx.storage.get<MatchmakingQueueEntry[]>(key)))).flatMap((entries) => entries ?? []);
     const expired = storedQueue.filter((entry) => now - entry.queuedAt >= MATCHMAKING_QUEUE_TTL_MS);
     const queue = storedQueue.filter((entry) => now - entry.queuedAt < MATCHMAKING_QUEUE_TTL_MS);
     for (const entry of expired) {
@@ -437,7 +473,10 @@ export class MatchmakerObject extends DurableObject<Env> {
       await recordEvent(this.env.DB, `queue-timeout:${entry.attemptId}`, 'queue-timeout', entry.queuedAt + MATCHMAKING_QUEUE_TTL_MS,
         undefined, undefined, entry.guestId);
     }
-    await this.ctx.storage.put('queue', queue);
+    for (const key of ['queue', 'queue:shadow']) {
+      const stored = (await this.ctx.storage.get<MatchmakingQueueEntry[]>(key)) ?? [];
+      await this.ctx.storage.put(key, stored.filter((entry) => now - entry.queuedAt < MATCHMAKING_QUEUE_TTL_MS));
+    }
     const tickets = await this.ctx.storage.list<MatchTicket>({ prefix: 'ticket:' });
     const expiredTicketKeys = [...tickets].filter(([, ticket]) => ticket.expiresAt <= now).map(([key]) => key);
     if (expiredTicketKeys.length) await this.ctx.storage.delete(expiredTicketKeys);
@@ -482,7 +521,9 @@ const CHANNEL_SOCKETS_PER_GUEST = 3;
 const CHANNEL_SOCKETS_PER_CLIENT = 20;
 
 export class LobbyObject extends DurableObject<Env> {
-  async getOnlinePlayerCount(): Promise<number> { return (await this.roster()).length; }
+  async getOnlinePlayerCount(): Promise<number> { return (await this.roster()).filter((player) => !this.shadowbannedRosterIds.has(player.playerId)).length; }
+  private shadowbannedRosterIds = new Set<string>();
+  async refreshRoster(): Promise<void> { await this.broadcastRoster(); }
   async getAdminSnapshot(): Promise<unknown[]> {
     const players = new Map<string, LobbyAttachment | LobbyGracePlayer>();
     const grace = await this.ctx.storage.list<LobbyGracePlayer>({ prefix: 'lobby:grace:' });
@@ -502,8 +543,14 @@ export class LobbyObject extends DurableObject<Env> {
     catch { return json({ error: 'Authentication required.' }, 401); }
     const clientKey = request.headers.get('CF-Connecting-IP') ?? 'unknown-client';
     const connections = this.connectedPlayers();
-    if (connections.filter((player) => player.playerId === playerId).length >= CHANNEL_SOCKETS_PER_GUEST
-      || connections.filter((player) => player.clientKey === clientKey).length >= CHANNEL_SOCKETS_PER_CLIENT) return rateLimited();
+    const existing = this.ctx.getWebSockets().filter((socket) => socket.readyState === WebSocket.OPEN &&
+      (socket.deserializeAttachment() as LobbyAttachment | null)?.playerId === playerId);
+    if (connections.filter((player) => player.clientKey === clientKey).length >= CHANNEL_SOCKETS_PER_CLIENT && existing.length === 0) return rateLimited();
+    if (existing.length >= CHANNEL_SOCKETS_PER_GUEST) {
+      const oldest = existing.reduce((a, b) =>
+        (a.deserializeAttachment() as LobbyAttachment).connectedAt <= (b.deserializeAttachment() as LobbyAttachment).connectedAt ? a : b);
+      oldest.close(1000, 'Replaced by a newer connection.');
+    }
     await this.ctx.storage.delete(`lobby:grace:${playerId}`);
     const pair = new WebSocketPair(); const [client, server] = Object.values(pair);
     this.ctx.acceptWebSocket(server);
@@ -521,8 +568,13 @@ export class LobbyObject extends DurableObject<Env> {
       if (message.type !== 'presence' || !isLobbyPresence(message.presence)) throw new Error('Invalid presence.');
       if (attachment.presence === message.presence) return;
       for (const candidate of this.ctx.getWebSockets()) {
+        if (candidate.readyState !== WebSocket.OPEN) continue;
         const player = candidate.deserializeAttachment() as LobbyAttachment | null;
         if (player?.playerId === attachment.playerId) candidate.serializeAttachment({ ...player, presence: message.presence });
+      }
+      if (await isShadowbanned(this.env.DB, attachment.playerId)) {
+        await recordEvent(this.env.DB, crypto.randomUUID(), 'shadow-lobby-presence', Date.now(), undefined, undefined,
+          attachment.playerId, { presence: message.presence }).catch(() => {});
       }
       await this.broadcastRoster();
     } catch { socket.send(JSON.stringify({ type: 'error', message: 'Invalid lobby message.' } satisfies LobbyServerMessage)); }
@@ -547,7 +599,7 @@ export class LobbyObject extends DurableObject<Env> {
 
   private connectedPlayers(exclude?: WebSocket): LobbyAttachment[] {
     return this.ctx.getWebSockets().flatMap((socket) => {
-      if (socket === exclude) return [];
+      if (socket === exclude || socket.readyState !== WebSocket.OPEN) return [];
       const player = socket.deserializeAttachment() as LobbyAttachment | null; return player ? [player] : [];
     });
   }
@@ -562,14 +614,18 @@ export class LobbyObject extends DurableObject<Env> {
 
   private async broadcastRoster(): Promise<void> {
     const players = await this.roster();
+    const banned = await Promise.all(players.map(async (player) => await isShadowbanned(this.env.DB, player.playerId) ? player.playerId : null));
+    this.shadowbannedRosterIds = new Set(banned.filter((id): id is string => id !== null));
     for (const socket of this.ctx.getWebSockets()) {
+      if (socket.readyState !== WebSocket.OPEN) continue;
       const self = socket.deserializeAttachment() as LobbyAttachment | null;
-      if (self) socket.send(JSON.stringify({ type: 'roster', selfId: self.playerId, players } satisfies LobbyServerMessage));
+      if (self) socket.send(JSON.stringify({ type: 'roster', selfId: self.playerId,
+        players: players.filter((player) => visibleToViewer(player.playerId, self.playerId, this.shadowbannedRosterIds)) } satisfies LobbyServerMessage));
     }
   }
 }
 
-interface WhiteboardAttachment { guestId: string; displayName: string; clientKey: string; messageTimes: number[]; accountType: 'guest' | 'protected'; isTest: boolean }
+interface WhiteboardAttachment { guestId: string; displayName: string; clientKey: string; messageTimes: number[]; accountType: 'guest' | 'protected'; isTest: boolean; connectedAt?: number; privateNextY?: number }
 interface WhiteboardPrune { throughSequence: number; removed: WhiteboardOperation[] }
 const WHITEBOARD_MAX_OPERATIONS = 2_000;
 const WHITEBOARD_PRUNE_OPERATIONS = 500;
@@ -620,17 +676,28 @@ export class WhiteboardObject extends DurableObject<Env> {
     catch { return json({ error: 'Authentication required.' }, 401); }
     const clientKey = request.headers.get('CF-Connecting-IP') ?? 'unknown-client';
     const connections = this.ctx.getWebSockets().flatMap((socket) => {
+      if (socket.readyState !== WebSocket.OPEN) return [];
       const attachment = socket.deserializeAttachment() as WhiteboardAttachment | null; return attachment ? [attachment] : [];
     });
-    if (connections.filter((player) => player.guestId === guestId).length >= CHANNEL_SOCKETS_PER_GUEST
-      || connections.filter((player) => player.clientKey === clientKey).length >= CHANNEL_SOCKETS_PER_CLIENT) return rateLimited();
+    const existing = this.ctx.getWebSockets().filter((socket) => socket.readyState === WebSocket.OPEN &&
+      (socket.deserializeAttachment() as WhiteboardAttachment | null)?.guestId === guestId);
+    if (connections.filter((player) => player.clientKey === clientKey).length >= CHANNEL_SOCKETS_PER_CLIENT && existing.length === 0) return rateLimited();
+    if (existing.length >= CHANNEL_SOCKETS_PER_GUEST) {
+      const oldest = existing.reduce((a, b) =>
+        ((a.deserializeAttachment() as WhiteboardAttachment).connectedAt ?? 0) <= ((b.deserializeAttachment() as WhiteboardAttachment).connectedAt ?? 0) ? a : b);
+      oldest.close(1000, 'Replaced by a newer connection.');
+    }
     const pair = new WebSocketPair(); const [client, server] = Object.values(pair);
-    this.ctx.acceptWebSocket(server); server.serializeAttachment({ guestId, displayName, clientKey, messageTimes: [], accountType, isTest } satisfies WhiteboardAttachment);
+    this.ctx.acceptWebSocket(server); server.serializeAttachment({ guestId, displayName, clientKey, messageTimes: [], accountType, isTest, connectedAt: Date.now() } satisfies WhiteboardAttachment);
     this.send(server, { type: 'snapshot', board: this.board });
     const visit = url.searchParams.get('visit');
     if (visit && validClientId(visit) && !this.board.operations.some((operation) => operation.clientOperationId === `join:${visit}`)) {
       if (this.rateLimiter.allow(guestId, 'text', Date.now())) {
         const operation = this.createSystemText(whiteboardSystemMessage(displayName, 'arrival'), `join:${visit}`);
+        if (await isShadowbanned(this.env.DB, guestId)) {
+          await this.privateOperation(server, operation, guestId, displayName, accountType, isTest);
+          return webSocketResponse(client, WHITEBOARD_SOCKET_PROTOCOL);
+        }
         const prune = this.pruneIfNeeded(operation);
         this.board.operations.push(operation); this.operationBytes += operationByteLength(operation);
         this.board.sequence = operation.sequence; this.board.nextY = operation.rowY + operation.rowSpan * this.board.rowHeight;
@@ -659,11 +726,16 @@ export class WhiteboardObject extends DurableObject<Env> {
       if (!message || !['chat', 'status', 'stroke', 'erase'].includes(message.type) || !validClientId(message.clientOperationId)) throw new Error('Invalid whiteboard message.');
       const duplicate = this.board.operations.find((operation) => operation.clientOperationId === message.clientOperationId);
       if (duplicate) { this.send(socket, { type: 'operation', operation: duplicate }); return; }
-      const operation = this.createOperation(message, attachment.displayName);
+      const shadowbanned = await isShadowbanned(this.env.DB, attachment.guestId);
+      const operation = this.createOperation(message, attachment.displayName, shadowbanned ? Math.max(this.board.nextY, attachment.privateNextY ?? 0) : undefined);
       if (!operation) throw new Error('Invalid whiteboard content.');
       const category: WhiteboardRateCategory = message.type === 'stroke' || message.type === 'erase' ? 'draw' : 'text';
       if (!this.rateLimiter.allow(attachment.guestId, category, Date.now())) {
         this.error(socket, 'rate-limited', 'Too many whiteboard operations.', message.clientOperationId); return;
+      }
+      if (shadowbanned) {
+        await this.privateOperation(socket, operation, attachment.guestId, attachment.displayName, attachment.accountType, attachment.isTest);
+        return;
       }
       const prune = this.pruneIfNeeded(operation);
       this.board.operations.push(operation); this.operationBytes += operationByteLength(operation); this.board.sequence = operation.sequence;
@@ -679,11 +751,11 @@ export class WhiteboardObject extends DurableObject<Env> {
     } catch (error) { this.error(socket, 'invalid-message', error instanceof Error ? error.message : 'Invalid whiteboard message.'); }
   }
 
-  private createOperation(message: WhiteboardClientMessage, displayName: string): WhiteboardOperation | undefined {
+  private createOperation(message: WhiteboardClientMessage, displayName: string, privateNextY?: number): WhiteboardOperation | undefined {
     const common = { id: crypto.randomUUID(), sequence: this.board.sequence + 1, clientOperationId: message.clientOperationId };
     if (message.type === 'status') {
       if (message.status !== 'ready') return;
-      return this.createSystemText(whiteboardSystemMessage(displayName, 'ready'), message.clientOperationId);
+      return this.createSystemText(whiteboardSystemMessage(displayName, 'ready'), message.clientOperationId, privateNextY);
     }
     if (message.type === 'chat') {
       const text = sanitizeText(message.text, 200);
@@ -692,7 +764,7 @@ export class WhiteboardObject extends DurableObject<Env> {
       const occurredAt = Date.now();
       const separator = needsWhiteboardSeparator(this.lastMessageAt, occurredAt);
       const rowSpan = whiteboardChatRowSpan(displayName, text, separator);
-      return { ...common, kind: 'text', displayName, text, color, occurredAt, separator, rowY: this.board.nextY, rowSpan };
+      return { ...common, kind: 'text', displayName, text, color, occurredAt, separator, rowY: privateNextY ?? this.board.nextY, rowSpan };
     }
     const points = sanitizePoints(message.points, this.board.top, this.board.top + this.board.maxHeight);
     if (points.length < 2) return;
@@ -701,12 +773,22 @@ export class WhiteboardObject extends DurableObject<Env> {
       : { ...common, kind: 'stroke', color: normalizeColor(message.color), width: 5, points };
   }
 
-  private createSystemText(text: string, clientOperationId: string): Extract<WhiteboardOperation, { kind: 'text' }> {
+  private createSystemText(text: string, clientOperationId: string, privateNextY?: number): Extract<WhiteboardOperation, { kind: 'text' }> {
     const occurredAt = Date.now();
     const separator = needsWhiteboardSeparator(this.lastMessageAt, occurredAt);
     const rowSpan = whiteboardSystemRowSpan(text, separator);
     return { kind: 'text', id: crypto.randomUUID(), sequence: this.board.sequence + 1, clientOperationId,
-      displayName: '', text, color: 'black', system: true, occurredAt, separator, rowY: this.board.nextY, rowSpan };
+      displayName: '', text, color: 'black', system: true, occurredAt, separator, rowY: privateNextY ?? this.board.nextY, rowSpan };
+  }
+
+  private async privateOperation(socket: WebSocket, operation: WhiteboardOperation, playerId: string,
+    displayName: string, accountType: 'guest' | 'protected', isTest: boolean): Promise<void> {
+    if (operation.kind === 'text') {
+      const attachment = socket.deserializeAttachment() as WhiteboardAttachment;
+      socket.serializeAttachment({ ...attachment, privateNextY: operation.rowY + operation.rowSpan * this.board.rowHeight });
+    }
+    await this.archiveOperation(operation, playerId, displayName, accountType, isTest, true);
+    this.send(socket, { type: 'private-operation', operation });
   }
 
   private async persistOperation(operation: WhiteboardOperation, prune?: WhiteboardPrune): Promise<void> {
@@ -718,11 +800,11 @@ export class WhiteboardObject extends DurableObject<Env> {
     });
   }
 
-  private async archiveOperation(operation: WhiteboardOperation, playerId: string, displayName: string, accountType: 'guest' | 'protected', isTest: boolean): Promise<void> {
+  private async archiveOperation(operation: WhiteboardOperation, playerId: string, displayName: string, accountType: 'guest' | 'protected', isTest: boolean, shadowbanned = false): Promise<void> {
     try {
       await this.env.DB.prepare(`INSERT OR IGNORE INTO whiteboard_archive
-        (operation_id, sequence, occurred_at, player_id, display_name, account_type, operation_json, is_test) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`)
-        .bind(operation.id, operation.sequence, Date.now(), playerId, displayName, accountType, JSON.stringify(operation), isTest ? 1 : 0).run();
+        (operation_id, sequence, occurred_at, player_id, display_name, account_type, operation_json, is_test, shadowbanned) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+        .bind(operation.id, operation.sequence, Date.now(), playerId, displayName, accountType, JSON.stringify(operation), isTest ? 1 : 0, shadowbanned ? 1 : 0).run();
     } catch { /* Archiving must never interrupt the public board. */ }
   }
 
@@ -757,7 +839,7 @@ export class WhiteboardObject extends DurableObject<Env> {
     this.broadcast({ type: 'trim', top: this.board.top });
   }
 
-  private broadcast(message: WhiteboardServerMessage): void { for (const socket of this.ctx.getWebSockets()) this.send(socket, message); }
+  private broadcast(message: WhiteboardServerMessage): void { for (const socket of this.ctx.getWebSockets()) if (socket.readyState === WebSocket.OPEN) this.send(socket, message); }
   private send(socket: WebSocket, message: WhiteboardServerMessage): void { socket.send(JSON.stringify(message)); }
   private error(socket: WebSocket, code: string, message: string, clientOperationId?: string): void {
     this.send(socket, { type: 'error', code, message, ...(clientOperationId ? { clientOperationId } : {}) });

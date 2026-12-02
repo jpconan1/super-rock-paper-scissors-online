@@ -11,6 +11,57 @@ function deferred<T>() {
 
 describe('matchmaking session adapters', () => {
   let storageValues: Map<string, string>;
+  test('reconnects a socket replaced by another tab', () => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response('{}', { status: 200 })));
+    const sockets: SocketMock[] = [];
+    class SocketMock {
+      static OPEN = 1;
+      readyState = 0;
+      private listeners = new Map<string, Array<(event: { code?: number; reason?: string }) => void>>();
+      constructor() { sockets.push(this); }
+      addEventListener(type: string, listener: (event: { code?: number; reason?: string }) => void) {
+        this.listeners.set(type, [...this.listeners.get(type) ?? [], listener]);
+      }
+      send() {}
+      close() {}
+      emit(type: string, event: { code?: number; reason?: string } = {}) {
+        this.readyState = type === 'open' ? 1 : type === 'close' ? 3 : this.readyState;
+        for (const listener of this.listeners.get(type) ?? []) listener(event);
+      }
+    }
+    vi.stubGlobal('WebSocket', SocketMock);
+    const adapter = new WebSocketShellSessionAdapter('https://example.test');
+    const internals = adapter as unknown as { onlineActive: boolean; whiteboardActive: boolean; connectLobbyPresence(): void; connectWhiteboard(): void };
+    internals.onlineActive = true; internals.whiteboardActive = true;
+    internals.connectLobbyPresence(); internals.connectWhiteboard();
+    sockets[0]!.emit('open'); sockets[1]!.emit('open');
+    sockets[0]!.emit('close', { code: 1000, reason: 'Replaced by a newer connection.' });
+    sockets[1]!.emit('close', { code: 1000, reason: 'Replaced by a newer connection.' });
+    vi.advanceTimersByTime(1_000);
+    expect(sockets).toHaveLength(4);
+    adapter.destroy();
+  });
+  test('returns to sign-in when socket failure reveals an expired session', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response('{}', { status: 401 })));
+    class SocketMock {
+      static OPEN = 1;
+      readyState = 0;
+      private listeners = new Map<string, Array<() => void>>();
+      addEventListener(type: string, listener: () => void) { this.listeners.set(type, [...this.listeners.get(type) ?? [], listener]); }
+      close() { this.readyState = 3; }
+      emit(type: string) { this.readyState = 3; for (const listener of this.listeners.get(type) ?? []) listener(); }
+    }
+    vi.stubGlobal('WebSocket', SocketMock);
+    const expired = vi.fn();
+    const adapter = new WebSocketShellSessionAdapter('https://example.test');
+    adapter.subscribe({ connection: vi.fn(), sessionExpired: expired, matchFound: vi.fn(), snapshot: vi.fn() });
+    const internals = adapter as unknown as { onlineActive: boolean; whiteboardActive: boolean; connectLobbyPresence(): void };
+    internals.onlineActive = true; internals.whiteboardActive = true;
+    internals.connectLobbyPresence();
+    (adapter as unknown as { lobbySocket: SocketMock }).lobbySocket.emit('close');
+    await vi.waitFor(() => expect(expired).toHaveBeenCalledOnce());
+    adapter.destroy();
+  });
   test('shows the server reason when a custom emblem save is rejected', async () => {
     vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(JSON.stringify({ error: 'Invalid custom emblem document.' }), {
       status: 400, headers: { 'content-type': 'application/json' },

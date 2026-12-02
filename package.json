@@ -17,7 +17,8 @@
     "d1:migrate:remote": "wrangler d1 migrations apply super-rps-online --remote",
     "assets:compress-staged": "scripts/compress-staged-assets.sh",
     "assets:check": "scripts/check-compressed-assets.sh && node scripts/validate-music-assets.mjs",
-    "audio:check": "node scripts/validate-music-assets.mjs"
+    "audio:check": "node scripts/validate-music-assets.mjs",
+    "wipes:export": "node scripts/export-wipes.mjs"
   },
   "devDependencies": {
     "@cloudflare/workers-types": "^5.20260812.1",

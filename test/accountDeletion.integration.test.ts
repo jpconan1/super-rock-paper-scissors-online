@@ -20,12 +20,13 @@ import migration14 from '../worker/migrations/0014_emblems.sql?raw';
 import migration15 from '../worker/migrations/0015_legacy_emblem_entitlements.sql?raw';
 import migration16 from '../worker/migrations/0016_beta_og_protected_accounts.sql?raw';
 import migration17 from '../worker/migrations/0017_google_deletion_confirmation.sql?raw';
+import migration18 from '../worker/migrations/0018_shadowbans.sql?raw';
 import { beginGoogleDeletion, consumeGoogleDeletion, finishGoogleDeletion } from '../worker/googleDeletion';
 import { completeEmblemMission, grantPlayerEmblem, hasCustomEmblemAccess, ownedPlayerEmblems, prestigePlayer, revokePlayerEmblem } from '../worker/playerEmblems';
 import { MAX_PROGRESS_UNITS } from '../src/core/progression';
 import { finalizeMatch } from '../worker/matchPersistence';
 
-const migrations = [migration1, migration2, migration3, migration4, migration5, migration6, migration7, migration8, migration9, migration10, migration11, migration12, migration13, migration14, migration15, migration16, migration17];
+const migrations = [migration1, migration2, migration3, migration4, migration5, migration6, migration7, migration8, migration9, migration10, migration11, migration12, migration13, migration14, migration15, migration16, migration17, migration18];
 let miniflare: Miniflare;
 let db: Awaited<ReturnType<Miniflare['getD1Database']>>;
 
@@ -95,6 +96,14 @@ beforeEach(async () => {
 });
 
 afterEach(async () => { await miniflare.dispose(); });
+
+test('account deletion removes shadowban state', async () => {
+  await seedUser('banned-user', 'feather-dizzy-pickle-cat-56', 'banned@example.com');
+  await db.prepare(`INSERT INTO shadowbans (player_id, reason, banned_by, banned_at) VALUES (?, 'abuse', 'admin', 1000)`)
+    .bind('feather-dizzy-pickle-cat-56').run();
+  await purgeAccountData(db, 'banned-user', 'banned@example.com');
+  expect(await db.prepare('SELECT 1 FROM shadowbans WHERE player_id = ?').bind('feather-dizzy-pickle-cat-56').first()).toBeNull();
+});
 
 test('Google deletion needs a matching fresh confirmation in the same session', async () => {
   const now = Date.now();

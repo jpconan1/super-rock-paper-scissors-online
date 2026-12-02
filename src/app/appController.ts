@@ -146,6 +146,10 @@ export class AppController {
     const options = this.options;
     this.unsubscribeSession = options.session.subscribe({
       connection: (state) => this.setConnectionState(state),
+      sessionExpired: () => {
+        this.playerName = '';
+        void this.navigate('title');
+      },
       matchFound: () => {},
       snapshot: (snapshot) => this.receiveSnapshot(snapshot),
       whiteboard: (message) => this.receiveWhiteboard(message),

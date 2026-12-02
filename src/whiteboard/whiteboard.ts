@@ -158,7 +158,7 @@ export function mountWhiteboard(options: {
         initialScrollObserver.observe(drawCanvas);
       }
       if (message.type === 'snapshot' || message.type === 'reset') { pendingTrim = undefined; model.setSnapshot(message.board); }
-      else if (message.type === 'operation') model.append(message.operation);
+      else if (message.type === 'operation' || message.type === 'private-operation') model.append(message.operation);
       else if (message.type === 'prune') model.prune(message.throughSequence);
       else if (message.type === 'error' && message.clientOperationId) model.reject(message.clientOperationId);
       else if (message.type === 'trim') {
@@ -190,7 +190,7 @@ export function mountWhiteboard(options: {
   };
 }
 
-function drawText(canvas: HTMLCanvasElement, board: WhiteboardSnapshot): void {
+export function drawText(canvas: HTMLCanvasElement, board: WhiteboardSnapshot): void {
   const context = canvas.getContext('2d'); if (!context) return;
   context.clearRect(0, 0, canvas.width, canvas.height);
   for (const operation of board.operations) {
@@ -198,7 +198,7 @@ function drawText(canvas: HTMLCanvasElement, board: WhiteboardSnapshot): void {
       context.save(); context.fillStyle = COLORS[operation.color]; context.font = '38px "Architects Daughter", cursive'; context.textBaseline = 'top';
       if (operation.separator && operation.occurredAt !== undefined) drawSeparator(context, whiteboardSeparatorLabel(operation.occurredAt), operation.rowY - board.top, board.width, board.rowHeight);
       const textY = operation.rowY - board.top + (operation.separator ? board.rowHeight : 0);
-      const lines = wrapText(context, whiteboardTextLabel(operation), operation.rowSpan - Number(operation.separator), board.width - 36);
+      const lines = wrapText(context, whiteboardTextLabel(operation), operation.rowSpan - Number(Boolean(operation.separator)), board.width - 36);
       lines.forEach((line, index) => context.fillText(line, 18, textY + index * 48, board.width - 36)); context.restore();
     } else if (operation.kind === 'erase') drawPath(context, operation, board.top, 0, false);
   }
